@@ -1,6 +1,13 @@
+# dataset is NOT committed (assignment rule) - download it, see README
 data/
 *.zip
-*.csv
+*.md5
+
+# environment / editor
 .venv/
 __pycache__/
 .ipynb_checkpoints/
+.DS_Store
+
+# local backup of an earlier run
+notebooks/DLC_A1_run1_backup.ipynb

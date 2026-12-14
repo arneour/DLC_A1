@@ -1,0 +1,10 @@
+Finding,Count,Details,Conclusion
+Exact duplicate rows,132819,9.4% of rows,Random split puts copies in train and test -> inflated metrics. Must dedup BEFORE splitting.
+Conflicting duplicates,248,2826 rows involved,"Same features, different label -> label noise; no model can get them all right."
+NaN values,661,Flow Bytes/s,Must be imputed; imputer fitted on train only.
+Infinity values,2237,"Flow Bytes/s, Flow Packets/s","Rate features divided by zero duration; convert to NaN, then impute."
+Negative values in non-negative features,1224323,"Flow Duration, Flow Bytes/s, Flow Packets/s, Flow IAT Mean, Flow IAT Max, Flow IAT Min, Fwd IAT Min, Fwd Header Length, Bwd Header Length, Fwd Header Length.1, Init_Win_bytes_forward, Init_Win_bytes_backward, min_seg_size_forward",Physically impossible (Init_Win = -1 is a 'not observed' sentinel); clip / flag.
+Constant columns,8,"Bwd PSH Flags, Bwd URG Flags, Fwd Avg Bytes/Bulk, Fwd Avg Packets/Bulk, Fwd Avg Bulk Rate, Bwd Avg Bytes/Bulk, Bwd Avg Packets/Bulk, Bwd Avg Bulk Rate",Carry no information; removed by VarianceThreshold fitted on train.
+Columns identical to another column,14,Total Fwd Packets = Subflow Fwd Packets; Total Backward Packets = Subflow Bwd Packets; Fwd Packet Length Mean = Avg Fwd Segment Size; Bwd Packet Length Mean = Avg Bwd Segment Size; Fwd PSH Flags = SYN Flag Count; Bwd PSH Flags = Bwd URG Flags = Fwd Avg Bytes/Bulk = Fwd Avg Packets/Bulk = Fwd Avg Bulk Rate = Bwd Avg Bytes/Bulk = Bwd Avg Packets/Bulk = Bwd Avg Bulk Rate; Fwd URG Flags = CWE Flag Count; Fwd Header Length = Fwd Header Length.1,Redundant (incl. Fwd Header Length.1); keep one per group.
+Broken label strings,3,"'Web Attack ï¿½ Brute Force', 'Web Attack ï¿½ Sql Injection', 'Web Attack ï¿½ XSS'",Encoding error in web attack labels; repair before per-attack analysis.
+Destination Port as feature,1,Destination Port,Attacks in this testbed target fixed ports -> shortcut feature; drop.

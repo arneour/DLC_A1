@@ -1,0 +1,231 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+% Shows a screenshot if the file exists, otherwise a placeholder box (so the PDF always compiles).
+\newcommand{\shot}[2]{%
+  \begin{figure}[!htbp]\centering
+  \IfFileExists{screenshots/#1.png}{\includegraphics[width=\columnwidth]{screenshots/#1.png}}%
+  {\fbox{\parbox[c][2cm][c]{0.9\columnwidth}{\centering screenshots/#1.png missing}}}
+  \caption*{Fig.~#1. #2}\end{figure}}
+\usepackage{caption}
+
+\begin{document}
+
+\title{Leakage-Free Data Preparation and MLP-Based\\Intrusion Detection on CIC-IDS2017}
+
+\author{\IEEEauthorblockN{Arnur Seidilla \quad [Team member 2] \quad [Team member 3]}
+\IEEEauthorblockA{Deep Learning in Cybersecurity (DLC), Assignment 1 --- Group CS-2417\\
+Repository: \url{https://github.com/<user>/DLC_A1}}}
+
+\maketitle
+
+% ======================================================================
+\begin{abstract}
+A vendor claims 99.9\% accuracy for a neural intrusion detector on CIC-IDS2017. We rebuilt a detector on the same data with a pipeline designed to prevent information leakage. An audit of a stratified 50\% sample (1.42M flows) found 9.4\% exact duplicate rows, 248 feature vectors with conflicting labels, invalid values and 14 redundant columns. We removed redundant columns and the destination port, deduplicated before splitting, and fitted all preprocessing on the training set only; a hash check confirms zero overlap between train, validation and test. On the untouched test set, an MLP reaches PR-AUC 0.9996 and gradient boosting 0.9980, while logistic regression reaches 0.9753. At a threshold chosen on validation, the best models still produce 0.7--0.9\% false positives, about 7,000--9,400 false alarms per million benign flows. A deliberately leaky pipeline scores perfectly on test rows copied from training, which shows why headline accuracy figures on this dataset are not meaningful.
+\end{abstract}
+
+% ======================================================================
+\section{Introduction}
+Before buying a commercial network intrusion detection system (NIDS), a security operations centre (SOC) needs to know how well it will work on traffic it has never seen. The vendor in our scenario reports 99.9\% accuracy on CIC-IDS2017~\cite{sharafaldin2018}, a public benchmark of labelled network flows. On this dataset almost any model reaches 99\% accuracy, so the number by itself says little.
+
+The main risk is \emph{data leakage}: information from the test set influences training. CIC-IDS2017 contains many identical flows, so a random split places copies of the same flow in both training and test sets, and the model is partly evaluated on data it has memorised~\cite{engelen2021,arp2022}. Leakage also happens when the scaler or imputer is fitted on all data, or when thresholds and early stopping are tuned on the test set.
+
+Our goal is a realistic estimate. We (i)~audit the dataset, (ii)~build independent splits and train-only preprocessing, (iii)~compare an MLP with logistic regression and gradient boosting, and (iv)~measure how much a naive pipeline inflates the results.
+
+% ======================================================================
+\section{Data}
+We used \texttt{MachineLearningCSV.zip} from the official CIC-IDS2017 page; its MD5 checksum matched the published value. The archive holds eight CSV files, one per capture session, with 78 CICFlowMeter features and a label. Because the machine has 8\,GB of RAM, we took a stratified 50\% sample by label (seed 42), which gives 1,415,371 flows. Fig.~\ref{fig:days} shows the benign and attack flows per day: Monday contains benign traffic only, while the Wednesday, PortScan and DDoS sessions are dominated by attacks.
+
+\begin{figure}[!t]\centering
+\includegraphics[width=\columnwidth]{fig1_label_per_day.png}
+\caption{Benign and attack flows per capture file (log scale, 50\% sample).}
+\label{fig:days}
+\end{figure}
+
+Table~\ref{tab:audit} summarises the audit. The most dangerous finding is the 132,819 exact duplicate rows (9.4\%). They are concentrated in a few attacks, for example DoS Hulk (28,564 duplicates) and PortScan (23,324). With a random split these copies would appear in both training and test sets. We also found 248 feature vectors that carry different labels (2,826 rows), which is consistent with the labelling errors reported by Engelen et al.~\cite{engelen2021}. The rate features contain NaN and Infinity values, caused by division by a zero flow duration. Most of the 1.22M negative values are \texttt{Init\_Win\_bytes} $=-1$, a sentinel meaning the TCP window was not observed. The three web attack labels contain a broken encoding character.
+
+\begin{table}[!t]\centering
+\caption{Audit of the raw data (50\% sample)}\label{tab:audit}
+\begin{tabular}{@{}lrl@{}}\toprule
+Finding & Count & Consequence\\\midrule
+Exact duplicate rows & 132,819 & copies cross a random split\\
+Conflicting duplicates & 248 (2,826 rows) & label noise\\
+NaN (Flow Bytes/s) & 661 & impute on train\\
+Infinity (2 rate features) & 2,237 & to NaN, impute\\
+Negative values & 1,224,323 & mostly Init\_Win $=-1$\\
+Constant columns & 8 & no information\\
+Identical to another column & 14 & redundant\\
+Broken label strings & 3 & repair\\
+Destination Port & 1 & shortcut feature\\\bottomrule
+\end{tabular}
+\end{table}
+
+% ======================================================================
+\section{Method}
+\subsection{Cleaning and leakage-free splits}
+The order of steps matters, because each step can create or hide duplicates:
+\begin{enumerate}
+\item \textbf{Columns.} We removed the 14 columns identical to another column (e.g., \texttt{Fwd Header Length.1}, \texttt{Subflow Fwd Packets}) and \texttt{Destination Port}. In this testbed several attacks always target the same port, so the model could learn the port instead of the behaviour. 63 features remain.
+\item \textbf{Stateless fixes.} We repaired the label strings, converted $\pm$Infinity to NaN, added a binary flag for \texttt{Init\_Win\_bytes} $=-1$ in both directions and clipped the other impossible negative values at 0. None of these steps learns anything from the data, so they are safe before the split.
+\item \textbf{Deduplication.} We removed exact duplicates (1,415,371 $\rightarrow$ 1,132,553 rows) and then dropped \emph{all} copies of conflicting feature vectors (1,132,189 rows), because we cannot tell which label is correct.
+\item \textbf{Split.} 70/15/15, stratified by attack label with very rare labels pooled, seed 42: 792,532 / 169,828 / 169,829 rows, each with an attack share of 14.93\%.
+\end{enumerate}
+
+Deduplication removed 20\% of the rows, more than the 9.4\% found in the audit. Removing the port and the redundant columns turned near-copies into exact copies. The clearest case is PortScan, which shrank from 79,465 to 1,057 flows: the scanned flows differed almost only in the destination port. Had we dropped the port \emph{after} deduplicating, about 78k identical PortScan flows would have been spread over all three splits.
+
+\textbf{Preprocessing.} A scikit-learn \texttt{Pipeline}~\cite{sklearn} is fitted on the training set only and applied unchanged to validation and test: median imputation (learns medians), $\operatorname{sign}(x)\log(1+|x|)$ (stateless), \texttt{VarianceThreshold} (learns which columns are constant) and \texttt{StandardScaler} (learns mean and standard deviation). The final input has 64 features.
+
+\textbf{Independence check.} We hashed every feature vector with \texttt{pd.util.hash\_pandas\_object}. No hash appears in more than one split (0 / 0 / 0). The row indices and hashes of every split are saved as a manifest in the repository.
+
+\subsection{Models}
+\textbf{Baselines.} Logistic regression with balanced class weights and \texttt{HistGradientBoostingClassifier} (HGB, 200 iterations) use the same splits and preprocessing. Hyperparameters were chosen by validation PR-AUC on a stratified 200k subsample of the training set; the final models were trained on the full training set. For logistic regression we tried $C\in\{0.001,0.01,0.1,1,10\}$ (best $C=10$, validation PR-AUC 0.9751). For HGB we tried learning rate $\in\{0.05,0.1,0.2\}$ $\times$ max leaf nodes $\in\{31,63,127\}$ (best 0.1 / 31, validation PR-AUC 0.99989).
+
+\textbf{MLP.} A PyTorch~\cite{pytorch} network $64\rightarrow128\rightarrow64\rightarrow1$ with ReLU and dropout 0.2 (16,641 parameters). Class imbalance is handled by \texttt{BCEWithLogitsLoss} with \texttt{pos\_weight} $=n_\text{neg}/n_\text{pos}=5.698$ computed on the training set. This makes a missed attack cost about 5.7 times more than a false alarm, without duplicating rows as a weighted sampler would. We train with Adam (learning rate $10^{-3}$, weight decay $10^{-5}$, batch size 2048) and stop early when validation PR-AUC has not improved for 5 epochs, keeping the best checkpoint. We ran seeds 0, 1 and 2.
+
+\textbf{Threshold.} For each model one threshold is chosen on the validation set with a fixed rule, the highest recall subject to FPR $\le 1\%$, and applied unchanged to the test set. The test set is used once, in a single cell.
+
+% ======================================================================
+\section{Results}
+\textbf{Training.} Fig.~\ref{fig:curves} shows the learning curves. Training and validation loss decrease together without divergence, so dropout and weight decay prevent overfitting. Early stopping selected epochs 28, 29 and 42. Validation PR-AUC over the three seeds is $0.99941 \pm 0.00002$, and on the test set PR-AUC is $0.99957 \pm 0.00000$ and F1 $0.9723 \pm 0.0009$. The variation between seeds is therefore much smaller than the gap between the MLP and logistic regression, but comparable to the gap between the MLP and HGB.
+
+\begin{figure}[!t]\centering
+\includegraphics[width=\columnwidth]{fig2_learning_curves.png}
+\caption{MLP loss (left) and validation PR-AUC (right) per epoch for three seeds; dotted lines mark the best epoch.}
+\label{fig:curves}
+\end{figure}
+
+\begin{table*}[!t]\centering
+\caption{Test-set results (threshold chosen on validation: max recall at FPR $\le$ 1\%)}\label{tab:results}
+\begin{tabular}{@{}lrrrrrrrrr@{}}\toprule
+Model & PR-AUC & F1 & Precision & Recall & FPR & ROC-AUC & Accuracy & Train time (s) & Inference (ms / 10k flows)\\\midrule
+Logistic regression & 0.9753 & 0.9325 & 0.9387 & 0.9263 & 1.06\% & 0.9956 & 0.9800 & 9.8 & 0.2\\
+HGB & 0.9980 & \textbf{0.9804} & \textbf{0.9619} & \textbf{0.9997} & \textbf{0.70\%} & \textbf{0.9999} & \textbf{0.9940} & 10.7 & 20.2\\
+MLP (best seed) & \textbf{0.9996} & 0.9730 & 0.9489 & 0.9984 & 0.94\% & 0.9999 & 0.9917 & 44.6 & 1.0\\\bottomrule
+\end{tabular}
+\end{table*}
+
+\textbf{Comparison.} Table~\ref{tab:results} shows the test results; hardware was a MacBook Air M2 (8\,GB, CPU only). PR-AUC is the primary metric: with 85\% benign flows, a model that labels everything benign already reaches 85\% accuracy, while PR-AUC measures how well attacks are ranked above benign flows. The MLP has the highest PR-AUC, but at the operating threshold HGB has higher F1, precision and recall and a lower FPR. Logistic regression is clearly weaker (PR-AUC 0.975), so the classes are not linearly separable and a non-linear model is justified. HGB trains as fast as logistic regression and is strong on these tabular, threshold-like features without any feature scaling. The MLP's PR-AUC gain of 0.0015 over HGB does not translate into fewer false alarms, so it is not worth its extra training time and tuning effort here.
+
+\begin{figure}[!t]\centering
+\includegraphics[width=0.8\columnwidth]{fig3_confusion.png}
+\caption{Test confusion matrix of the MLP, the model with the best validation PR-AUC.}
+\label{fig:cm}
+\end{figure}
+
+\textbf{Errors.} The MLP misses 41 of 25,356 attacks and raises 1,362 false alarms on 144,473 benign flows (Fig.~\ref{fig:cm}). Table~\ref{tab:perlabel} gives recall per attack label. Bot (86.4\%), SSH-Patator (95.2\%) and the web attacks (95--96\%) are missed most often. The missed flows are tiny: median 1 forward packet, 6 bytes and 51\,$\mu$s duration, compared with 5 packets and 63\,s for detected attacks. A single short packet carries almost no behavioural information and looks like an ordinary benign connection attempt. Heartbleed, SQL injection and Infiltration have only 1--2 test examples, so we report them as counts and draw no conclusions from them.
+
+\begin{table}[!t]\centering
+\caption{Test recall per attack label (MLP)}\label{tab:perlabel}
+\begin{tabular}{@{}lrr@{}}\toprule
+Label & Detected / total & Recall\\\midrule
+DoS Hulk & 13,034 / 13,036 & 0.9998\\
+DDoS & 9,601 / 9,602 & 0.9999\\
+DoS GoldenEye & 772 / 772 & 1.0000\\
+FTP-Patator & 461 / 461 & 1.0000\\
+DoS slowloris & 408 / 408 & 1.0000\\
+DoS Slowhttptest & 393 / 394 & 0.9975\\
+SSH-Patator & 238 / 250 & 0.9520\\
+PortScan & 158 / 159 & 0.9937\\
+Web Attack -- Brute Force & 106 / 111 & 0.9550\\
+Bot & 95 / 110 & 0.8636\\
+Web Attack -- XSS & 47 / 49 & 0.9592\\
+Infiltration & 2 / 2 & count only\\
+Heartbleed & 0 / 1 & count only\\
+Web Attack -- SQL Injection & 0 / 1 & count only\\\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Operational cost.} For a SOC that sees one million (mostly benign) flows per day, an FPR of 0.94\% means about 9,400 false alarms per day for the MLP and about 7,000 for HGB. That is far more than analysts can review, even though accuracy is above 99\%.
+
+% ======================================================================
+\section{Leakage Experiment}
+We built a deliberately naive pipeline: no deduplication, destination port and redundant columns kept, imputer and scaler fitted on all rows, and a random 70/15/15 split of the raw rows. We trained HGB with the same hyperparameters and the same threshold rule. In the naive split, 24,213 of 212,306 test rows (11.4\%) have an exact copy in the training set.
+
+\begin{table}[!t]\centering
+\caption{Naive vs.\ clean pipeline (HGB, test set)}\label{tab:leak}
+\begin{tabular}{@{}lrrr@{}}\toprule
+Metric & Naive & Clean & Difference\\\midrule
+PR-AUC & 0.9969 & 0.9980 & $-0.0012$\\
+F1 & 0.9893 & 0.9804 & $+0.0089$\\
+Precision & 0.9793 & 0.9619 & $+0.0175$\\
+Recall & 0.9995 & 0.9997 & $-0.0002$\\
+FPR & 0.52\% & 0.70\% & $-0.18$ pp\\
+Accuracy & 0.9957 & 0.9940 & $+0.0017$\\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]\centering
+\caption{Naive HGB on test rows with and without a copy in training}\label{tab:seen}
+\begin{tabular}{@{}lrr@{}}\toprule
+ & With copy & Without copy\\\midrule
+Rows & 24,213 & 188,093\\
+Attack share & 39.4\% & 17.2\%\\
+PR-AUC & 1.0000 & 0.9963\\
+ROC-AUC & 1.0000 & 0.9992\\
+Recall & 1.0000 & 0.9993\\
+Precision & 0.9892 & 0.9764\\\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:leak} compares the two pipelines. The naive pipeline reports higher precision (+1.7 points), F1 (+0.9 points) and accuracy, and a lower FPR. Precision changed most because it depends directly on how many false positives are counted, and many of the naive "correct" decisions are on copied rows. Table~\ref{tab:seen} shows where the advantage comes from: on test rows that also appear in training, the naive model is perfect (PR-AUC, ROC-AUC and recall all 1.000), which is memorisation rather than detection. These rows are also much richer in attacks (39\% vs.\ 17\%), so the naive test set is easier and not representative.
+
+The naive PR-AUC is slightly lower than the clean one because the two test sets differ: the naive set still contains the conflicting duplicates, whose label noise no model can fit, and a different mix of attacks. The two numbers are therefore not directly comparable. The naive numbers must not be reported as results, because they measure recall of training data, not generalisation. A reviewer can detect this leakage by checking whether a paper deduplicates before splitting, whether it uses identifiers or ports, and by re-running a hash-overlap check like ours.
+
+% ======================================================================
+\section{Discussion and Limitations}
+\begin{itemize}
+\item \textbf{Sample.} We used a 50\% stratified sample because of memory limits. This lowers the duplicate share (9.4\% instead of about 12\% on the full data) and halves the rarest classes.
+\item \textbf{Same capture environment.} Train and test come from the same week and testbed. A random split, even without duplicates, does not test generalisation to new networks or to future attacks; a split by day would be stricter.
+\item \textbf{Rare classes.} Heartbleed, SQL injection and Infiltration have 1--2 test examples, so their performance is unknown.
+\item \textbf{Labels.} We removed conflicting duplicates but did not relabel flows. Other labelling errors documented in~\cite{engelen2021} remain.
+\item \textbf{Tuning.} The best logistic regression $C$ is at the edge of the grid, and the MLP architecture was not tuned. The naive-vs-clean comparison uses different test sets.
+\end{itemize}
+
+% ======================================================================
+\section{Conclusion}
+On a leakage-free pipeline, CIC-IDS2017 is still easy for non-linear models: gradient boosting and an MLP reach PR-AUC above 0.998. The meaningful measure, however, is the false-alarm rate. At 0.7--0.9\% FPR a SOC would receive thousands of false alerts per day. A vendor's 99.9\% accuracy says nothing about this and can be produced by duplicates that leak from training into test. We recommend that the company ask the vendor for PR-AUC and FPR on a deduplicated, independently split test set, preferably from a different network.
+
+% ======================================================================
+\begin{thebibliography}{9}
+\bibitem{sharafaldin2018} I.~Sharafaldin, A.~H.~Lashkari, and A.~A.~Ghorbani, ``Toward generating a new intrusion detection dataset and intrusion traffic characterization,'' in \emph{Proc. ICISSP}, 2018, pp.~108--116.
+\bibitem{engelen2021} G.~Engelen, V.~Rimmer, and W.~Joosen, ``Troubleshooting an intrusion detection dataset: the CICIDS2017 case study,'' in \emph{Proc. IEEE Security and Privacy Workshops (SPW)}, 2021, pp.~7--12.
+\bibitem{arp2022} D.~Arp \emph{et al.}, ``Dos and don'ts of machine learning in computer security,'' in \emph{Proc. USENIX Security Symposium}, 2022, pp.~3971--3988.
+\bibitem{sklearn} F.~Pedregosa \emph{et al.}, ``Scikit-learn: Machine learning in Python,'' \emph{J. Mach. Learn. Res.}, vol.~12, pp.~2825--2830, 2011.
+\bibitem{pytorch} A.~Paszke \emph{et al.}, ``PyTorch: An imperative style, high-performance deep learning library,'' in \emph{Proc. NeurIPS}, 2019.
+\end{thebibliography}
+
+% ======================================================================
+\clearpage
+\appendices
+\section{Evidence}
+\shot{A1}{Task 1: label distribution per day.}
+\shot{A2}{Task 1: counting duplicates and conflicting labels.}
+\shot{A3}{Task 1: final audit table.}
+\shot{A4}{Task 2: row counts before and after deduplication.}
+\shot{A5}{Task 2: split sizes and label counts per split.}
+\shot{A6}{Task 2: preprocessing pipeline fitted on train, applied to validation and test.}
+\shot{A7}{Task 2: overlap check between splits (0 / 0 / 0) and split manifest.}
+\shot{A8}{Task 3: logistic regression search, validation PR-AUC for every $C$.}
+\shot{A9}{Task 3: gradient boosting search, validation PR-AUC for every setting.}
+\shot{A10}{Task 4: MLP model class and \texttt{pos\_weight}.}
+\shot{A11}{Task 4: training loop with early stopping on validation PR-AUC.}
+\shot{A12}{Task 4: learning curves.}
+\shot{A13}{Task 4: three seeds with mean and standard deviation, parameter count and timings.}
+\shot{A14}{Task 5: test-set evaluation and metric table for all models.}
+\shot{A15}{Task 5: confusion matrix and recall per attack label with counts.}
+\shot{A16}{Task 6: naive pipeline and count of test rows with a copy in train.}
+\shot{A17}{Task 6: naive vs.\ clean metrics.}
+\shot{A18}{Task 6: naive model on test rows with and without a copy in train.}
+
+\section{Contributions and Disclosure}
+\textbf{Contributions.} [Name 1]: Tasks 1--2 (commits \texttt{abc1234}, \dots). [Name 2]: Tasks 3 and 5. [Name 3]: Tasks 4 and 6. Fill in from \texttt{git log}.
+
+\textbf{Reused code, data and models.} CIC-IDS2017 dataset~\cite{sharafaldin2018}; scikit-learn~\cite{sklearn} and PyTorch~\cite{pytorch}. No pretrained models were used.
+
+\textbf{AI tools.} [Only if allowed by the instructor:] Claude (Anthropic) was used to draft the notebook structure and a first version of this report. We ran all code ourselves, checked every number against the notebook output, and rewrote the text in our own words.
+
+\end{document}
